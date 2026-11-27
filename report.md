@@ -134,22 +134,30 @@ Executing: echo $((AAAAAAAAAAAAAAA))
 0
 ~~~
 
-程序正常打印结果并继续运行，最终以退出码 0 结束，**没有任何报错**。
+程序正常打印结果，然后回到循环开头再次提示输入，**没有任何报错**。（若输入到此就结束（EOF），第二次 `gets` 会返回 `NULL`，程序会打印 `42_is_The_Ànswer` 并以退出码 0 退出。）
 
 原因：20 个 `A` 加末尾 `\0` 共 21 字节，写入范围是 `[rbp-0x10, rbp+0x4]`。它覆盖了 `expression` 的全部 16 字节，并淹没了保存的 `rbp`（`[rbp]`）的**低 5 个字节**，但**没有碰到 `[rbp+8]` 处的返回地址**。`leave` 只是把被写坏的 `rbp` 弹出到寄存器里，而 `main` 在 `input` 返回后并不使用 `rbp` 去访问内存（它只做 `mov eax,0` 和 `call eval`），所以这个"坏值"一直没有被用到，程序看起来一切正常。
 
 
+![图 2-1 输入 20 个字符：程序不报错](figs/fig-2-1.png)
+
 ### 2.2 输入 32 个字符：程序崩溃
 
 ~~~
+$ ./dark-calc
 Enter an expression (length up to 15):
-Segmentation fault (core dumped)
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA          <- 手敲的 32 个 A（终端回显）
+段错误 (核心已转储)
 ~~~
+
+（那行 `A` 是终端把你敲进去的字符原样回显出来的；`gets` 不限制长度，你敲多少它收多少。）
 
 程序在 `input` 返回时崩溃，退出码 139（即 128 + 11，11 是 `SIGSEGV`）。
 
 原因：32 个 `A` 加 `\0` 共 33 字节，写入范围是 `[rbp-0x10, rbp+0x11]`，其中第 25～32 个字节（相对缓冲区偏移 24～31）正好落在 `[rbp+8]`，把返回地址改写成了 `0x4141414141414141`（8 个 `A` 的 ASCII 码）。`input` 执行 `ret` 时把这个值弹进 `rip`，CPU 试图从 `0x4141414141414141` 取指令，该地址不在进程的地址空间内，于是触发段错误。
 
+
+![图 2-2 输入 32 个字符：段错误](figs/fig-2-2.png)
 
 ### 2.3 用 GDB 观察超量数据写到了哪里
 
@@ -227,6 +235,8 @@ Segmentation fault (core dumped)
 | 0x18 | 8 | `0x401a6b` | 覆盖返回地址 → `mov edi, command_buf; call system` |
 | 0x20 | 8 | `0x401880` | `exit@plt`，让 `eval()` 返回时干净退出 |
 
+![图 3-1 payload.py 生成的 40 个字节](figs/fig-3-1.png)
+
 第二段的 `0x401a6b` 是关键：它不是函数的开头，而是 `eval()` 中间一条普通指令，跳过它并不会破坏任何前提——`command_buf` 已经被 `strcpy` 填好了。
 
 第四段用了一点技巧：被跳过的 `eval()` 结尾还有一次 `leave; ret`，此时 `rbp` 仍指向 `input` 的栈帧。我们把 saved rbp 改成“返回地址槽”的地址，`leave` 就会把 `rsp` 挪到那里，紧接着的 `ret` 正好弹出我们放在偏移 0x20 的 `exit@plt`，程序于是**干净退出而不是崩溃**。
@@ -254,6 +264,8 @@ systemd,1 --system --deserialize=108 splash
 
 exit=16
 ~~~
+
+![图 3-2 攻击结果：进程树与炸弹输出](figs/fig-3-2.png)
 
 `pstree` 的输出就是最直接的证据：`dark-calc` 通过 `sh -c ./malware` 拉起 `malware`，进程树上 `dark-calc` 确实是它的祖先，所以脚本判定“引爆成功”。
 
@@ -358,6 +370,8 @@ exit=16
 0x721000800ff7    0f 05                 syscall             ; exit(0)
 ~~~
 
+![图 5-1 payload_dark.py 生成的 41 字节](figs/fig-5-1.png)
+
 这里有一个坑值得记录：`grade_eval` 的 prologue 里有 `sub rsp, 0x10` 和 `mov dword ptr [rbp-4], edi`，后者会写 4 个字节到 `0x721000800fdc`。如果 `call` 之后紧接着就写退出代码，这段代码会被 `grade_eval` 自己抹掉。所以 shellcode 用一条 `jmp +0x14` 跳过这 16 字节，把退出代码放到返回地址槽上方（`0x...ff0`），那里 `grade_eval` 不会碰。
 
 ### 5.3 实验结果
@@ -369,6 +383,8 @@ Enter an expression (length up to 15):
  Hope A will be your grade!
 exit=0
 ~~~
+
+![图 5-2 栈上 shellcode 执行结果](figs/fig-5-2.png)
 
 进程以退出码 0 正常结束——`syscall` 直接调用了 `exit(60)`，没有崩溃。
 
@@ -432,6 +448,8 @@ exit=0
 | 0x30 | `0x401978` | `grade_eval` |
 | 0x38 | `0x4016e0` | `exit@plt` |
 
+![图 6-1 ROP 链的 64 字节](figs/fig-6-1.png)
+
 **关于第一个 `ret`**：函数入口处 `rsp` 应当是 `16 字节对齐 + 8`（因为 `call` 会压入 8 字节返回地址）。我们通过 `ret` 直接跳进 `grade_eval` 时，`rsp` 是 16 字节对齐的，`grade_eval` 内部的 `printf` 会用到 `movaps` 对齐访问，栈不对齐就会崩在 libc 里。因此在链首多放一个 `ret` gadget，相当于“空跳一次”，把 `rsp` 额外抬高 8 字节，问题就解决了。
 
 被 `grade_eval` 调用时 `rsp` 的对齐情况：
@@ -453,6 +471,8 @@ Enter an expression (length up to 15):
  Hope A will be your grade!
 exit=16
 ~~~
+
+![图 6-2 ROP 攻击结果](figs/fig-6-2.png)
 
 整个过程中**栈上没有任何一个字节被执行**，所有指令都来自 `dark-calc-nx` 自己的 `.text` 段，栈只是被当作“返回地址的传送带”。栈地址每次运行都不同也没关系——我们只依赖 `0x401xxx` 这些固定地址。
 
@@ -516,6 +536,8 @@ exit=16
 | 0x20 – 0xff | – | `B` 填充 |
 | 0x100 | 4 | `0xa8`（覆盖 `len`） |
 
+![图 7-1 payload_canary.py 的 260 字节](figs/fig-7-1.png)
+
 ### 7.4 实验结果
 
 ~~~
@@ -524,6 +546,8 @@ Enter a log message:
 
  Hope A will be your grade!
 ~~~
+
+![图 7-2 绕过 Canary 的攻击结果](figs/fig-7-2.png)
 
 消息打印之后进程段错误退出——这是预期的：`grade_eval` 返回后链上已经没有下一个地址了，而且输出早已被 `grade_eval` 里的 `fflush(stdout)` 刷出。
 
