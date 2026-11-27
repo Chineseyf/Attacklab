@@ -57,7 +57,6 @@ li { margin: 0.8mm 0; }
 <p>验证方法：在 <code>main</code> 的 <code>0x401ac7</code>（<code>mov eax, 0x0</code>）处下断点，用 <code>si</code> 逐条执行：</p>
 <ol><li>执行 <code>0x401ac7 mov eax, 0x0</code> 后，<code>rsp = 0x721000800ff0</code>；</li><li>执行 <code>0x401acc call 0x401977 &lt;input&gt;</code> 后，<code>rsp = 0x721000800fe8</code>，且 <code>[0x721000800fe8] = 0x401ad1</code>；</li><li>进入 <code>input</code>，执行完 prologue 后 <code>rbp = 0x721000800fe0</code>，于是 <code>0x721000800fe8</code> 正是 <code>[rbp + 8]</code>。</li></ol>
 <p>因此，<code>[rbp+8]</code> 处的值不是 <code>input</code> 写入的，而是调用者 <code>main</code> 的 <code>call</code> 指令压入的。</p>
-<p>&lt;!-- 图 1-5 待补：单步执行 call 前后的栈 --&gt;</p>
 <h3>1.5 <code>call</code>、prologue、<code>leave</code>、<code>ret</code> 各自的作用</h3>
 <p>从 <code>input</code> 被调用到返回，四个动作的完整过程：</p>
 <table><thead><tr><th>动作</th><th>指令</th><th>对栈的影响</th><th>作用</th></tr></thead><tbody><tr><td><code>call</code></td><td><code>call 0x401977 &lt;input&gt;</code></td><td><code>rsp -= 8</code>，<code>[rsp] = 返回地址</code></td><td>把返回地址压栈，然后跳转到被调函数入口。</td></tr><tr><td>prologue</td><td><code>push rbp</code> / <code>mov rbp,rsp</code> / <code>sub rsp,0x10</code></td><td><code>rsp -= 8</code>，再 <code>rsp -= 16</code></td><td>保存调用者的帧基址、建立自己的栈帧、为局部变量分配空间。</td></tr><tr><td><code>leave</code></td><td><code>mov rsp,rbp</code> / <code>pop rbp</code></td><td><code>rsp = rbp</code>，然后 <code>rsp += 8</code></td><td><code>mov rsp,rbp</code> 丢弃局部变量区；<code>pop rbp</code> 恢复调用者的帧基址。</td></tr><tr><td><code>ret</code></td><td><code>ret</code></td><td><code>rsp += 8</code></td><td>从栈顶弹出返回地址送进 <code>rip</code>，控制流回到调用者的下一条指令。</td></tr></tbody></table>
@@ -83,13 +82,11 @@ Executing: echo $((AAAAAAAAAAAAAAA))
 0</code></pre>
 <p>程序正常打印结果并继续运行，最终以退出码 0 结束，<strong>没有任何报错</strong>。</p>
 <p>原因：20 个 <code>A</code> 加末尾 <code>\0</code> 共 21 字节，写入范围是 <code>[rbp-0x10, rbp+0x4]</code>。它覆盖了 <code>expression</code> 的全部 16 字节，并淹没了保存的 <code>rbp</code>（<code>[rbp]</code>）的<strong>低 5 个字节</strong>，但<strong>没有碰到 <code>[rbp+8]</code> 处的返回地址</strong>。<code>leave</code> 只是把被写坏的 <code>rbp</code> 弹出到寄存器里，而 <code>main</code> 在 <code>input</code> 返回后并不使用 <code>rbp</code> 去访问内存（它只做 <code>mov eax,0</code> 和 <code>call eval</code>），所以这个&quot;坏值&quot;一直没有被用到，程序看起来一切正常。</p>
-<p>&lt;!-- 图 2-1 待补：20 个 A 的输出 --&gt;</p>
 <h3>2.2 输入 32 个字符：程序崩溃</h3>
 <pre><code>Enter an expression (length up to 15):
 Segmentation fault (core dumped)</code></pre>
 <p>程序在 <code>input</code> 返回时崩溃，退出码 139（即 128 + 11，11 是 <code>SIGSEGV</code>）。</p>
 <p>原因：32 个 <code>A</code> 加 <code>\0</code> 共 33 字节，写入范围是 <code>[rbp-0x10, rbp+0x11]</code>，其中第 25～32 个字节（相对缓冲区偏移 24～31）正好落在 <code>[rbp+8]</code>，把返回地址改写成了 <code>0x4141414141414141</code>（8 个 <code>A</code> 的 ASCII 码）。<code>input</code> 执行 <code>ret</code> 时把这个值弹进 <code>rip</code>，CPU 试图从 <code>0x4141414141414141</code> 取指令，该地址不在进程的地址空间内，于是触发段错误。</p>
-<p>&lt;!-- 图 2-2 待补：32 个 A 导致 Segmentation fault --&gt;</p>
 <h3>2.3 用 GDB 观察超量数据写到了哪里</h3>
 <p>在 GDB 中于 <code>input</code> 的 <code>leave</code> 指令（<code>0x4019d5</code>）处下断点，用 32 个 <code>A</code> 作为输入，此时 <code>gets</code> 已执行完，查看 <code>[rbp-0x10]</code> 起的内存：</p>
 <pre><code>(gdb) x/6gx $rbp-0x10
